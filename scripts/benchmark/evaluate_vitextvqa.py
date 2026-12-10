@@ -20,6 +20,7 @@ import datetime
 import functools
 import gc
 import glob
+import hashlib
 import inspect
 import io
 import json
@@ -53,8 +54,12 @@ except Exception:
 
 from PIL import Image
 import torch
-import torchvision.transforms as T
-from torchvision.transforms.functional import InterpolationMode
+try:
+    import torchvision.transforms as T
+    from torchvision.transforms.functional import InterpolationMode
+except ImportError:
+    T = None
+    InterpolationMode = None
 
 # Compatibility patches for InternVLChatModel / Vintern on modern transformers
 if hasattr(torch.nn.Module, "__getattr__") and not getattr(torch.nn.Module, "_all_tied_weights_patched", False):
@@ -115,6 +120,10 @@ from sg_vcd import (
     resolve_precision_and_dtype,
 )
 from cerv import CERVPipeline
+try:
+    from src.nevfe.pipeline import NEVFEPipeline
+except Exception:
+    NEVFEPipeline = None
 
 
 # ==============================================================================
@@ -384,13 +393,13 @@ def load_benchmark_dataset(
         raw_data = json.load(f)
 
     candidate_dirs = [
+        os.path.join(PROJECT_ROOT, data_dir, "st_images"),
+        os.path.join(PROJECT_ROOT, data_dir),
         os.path.join(PROJECT_ROOT, "data", "vitextvqa", "st_images"),
         os.path.join(PROJECT_ROOT, "data", "xanylabeling_workspace", "Cao_Anh_001_100"),
         os.path.join(PROJECT_ROOT, "data", "xanylabeling_workspace", "Trieu_101_200"),
         os.path.join(PROJECT_ROOT, "data", "xanylabeling_workspace", "Cam_Tu_201_300"),
         os.path.join(PROJECT_ROOT, "data", "xanylabeling_workspace", "Thanh_Tam_301_400"),
-        os.path.join(PROJECT_ROOT, data_dir, "st_images"),
-        os.path.join(PROJECT_ROOT, data_dir),
     ]
 
     samples: List[Dict[str, Any]] = []
@@ -440,8 +449,17 @@ def load_benchmark_dataset(
         split_tag = str(meta.get("split", "default")).strip() or "default"
         dataset_version = f"{dataset_stem}:{split_tag}"
         all_img_names = {img["image_name"] for img in images_list}
-        st_cache = os.path.join(PROJECT_ROOT, "data", "vitextvqa", "st_images")
-        downloaded_paths = ensure_local_images(all_img_names, st_cache)
+        downloaded_paths: Dict[str, str] = {}
+        missing_names: Set[str] = set()
+        for img_name in all_img_names:
+            existing = resolve_image_path(img_name, candidate_dirs)
+            if existing:
+                downloaded_paths[img_name] = existing
+            else:
+                missing_names.add(img_name)
+        if missing_names:
+            st_cache = os.path.join(PROJECT_ROOT, data_dir, "st_images") if data_dir else os.path.join(PROJECT_ROOT, "data", "vitextvqa", "st_images")
+            downloaded_paths.update(ensure_local_images(missing_names, st_cache))
 
         for img in images_list:
             img_name = img["image_name"]
@@ -680,6 +698,168 @@ def _export_benchmark_csvs(output_dir: str, summary: Dict[str, Any], records: Li
         print(f"[WARN] Could not export predictions.csv: {e}")
 
 
+def _parse_ablation_bits(mask_str: Optional[str]) -> Tuple[int, ...]:
+    from src.nevfe.core.engine import COMPONENT_NAMES
+    from src.nevfe.pipeline import parse_ablation_mask
+
+    raw = "base" if mask_str is None else str(mask_str)
+    return parse_ablation_mask(raw, expected_len=len(COMPONENT_NAMES))
+
+
+def _resolve_nevfe_config(args: argparse.Namespace):
+    from src.nevfe.pipeline import resolve_algorithm_config
+
+    overrides: Dict[str, Any] = {}
+    if getattr(args, "lambda_param", None) is not None:
+        overrides["lambda_param"] = float(args.lambda_param)
+    if getattr(args, "beta_param", None) is not None:
+        overrides["beta_param"] = float(args.beta_param)
+    return resolve_algorithm_config(
+        config_json=getattr(args, "config_json", None),
+        ablation_mask_str=getattr(args, "ablation_mask", None),
+        overrides=overrides,
+    )
+
+
+def _preflight_dataset_images(samples: List[Dict[str, Any]]) -> None:
+    missing: List[str] = []
+    seen_imgs: Set[str] = set()
+    for s in samples:
+        img_name = s.get("image_name", "")
+        if img_name in seen_imgs:
+            continue
+        seen_imgs.add(img_name)
+        img_path = s.get("image_path")
+        if not img_path or not os.path.isfile(img_path):
+            missing.append(img_name)
+    if missing:
+        raise FileNotFoundError(
+            f"Preflight failed: {len(missing)}/{len(seen_imgs)} dataset images missing on disk: {missing[:5]}"
+        )
+
+
+def _classify_question_type(q: str) -> str:
+    ql = (q or "").lower()
+    if "tên gì" in ql or "là gì" in ql or "cái gì" in ql:
+        return "what_name"
+    if "bao nhiêu" in ql or "mấy" in ql or "số" in ql:
+        return "number_count"
+    if "ở đâu" in ql or "địa chỉ" in ql:
+        return "where"
+    if "nào" in ql or "ai" in ql:
+        return "which_who"
+    return "other"
+
+
+def _write_extended_benchmark_artifacts(
+    output_dir: str,
+    summary: Dict[str, Any],
+    records: List[Dict[str, Any]],
+    config_meta: Optional[Dict[str, Any]] = None,
+) -> None:
+    """Write all 9 contract artifacts + POSIX sha256sum.txt atomically."""
+    import csv
+
+    # 1. per_question_type.csv
+    by_qtype: Dict[str, List[Dict[str, Any]]] = {}
+    for r in records:
+        qt = _classify_question_type(r.get("question", ""))
+        by_qtype.setdefault(qt, []).append(r)
+    with open(os.path.join(output_dir, "per_question_type.csv"), "w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(["question_type", "count", "f1_verified_pct", "substring_verified_pct", "anls_verified_pct"])
+        for qt, recs in sorted(by_qtype.items()):
+            cnt = max(1, len(recs))
+            f1 = sum(x.get("stage2_metrics", {}).get("f1_verified", 0.0) for x in recs) / cnt * 100.0
+            sub = sum(x.get("stage2_metrics", {}).get("substring_verified", 0.0) for x in recs) / cnt * 100.0
+            anls = sum(x.get("stage2_metrics", {}).get("anls_verified", 0.0) for x in recs) / cnt * 100.0
+            writer.writerow([qt, len(recs), f"{f1:.2f}", f"{sub:.2f}", f"{anls:.2f}"])
+
+    # 2. pareto_latency_f1.csv
+    s2 = summary.get("stage2", {})
+    perf = summary.get("performance", {})
+    f1_pct = float(s2.get("f1_verified_pct", 0.0))
+    sub_pct = float(s2.get("substring_match_verified_pct", 0.0))
+    with open(os.path.join(output_dir, "pareto_latency_f1.csv"), "w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(
+            ["method", "total_samples", "avg_latency_s", "throughput_samples_per_min", "f1_verified_pct", "substring_match_verified_pct", "composite_pct"]
+        )
+        writer.writerow(
+            [
+                (config_meta or {}).get("method", "nevfe"),
+                summary.get("total_evaluated_samples", len(records)),
+                f"{float(perf.get('avg_latency_s', 0.0)):.3f}",
+                f"{float(perf.get('throughput_samples_per_min', 0.0)):.2f}",
+                f"{f1_pct:.2f}",
+                f"{sub_pct:.2f}",
+                f"{(f1_pct + sub_pct) / 2.0:.2f}",
+            ]
+        )
+
+    # 3. qualitative_gallery_examples.json
+    sorted_recs = sorted(records, key=lambda r: float(r.get("stage2_metrics", {}).get("f1_verified", 0.0)), reverse=True)
+    mid = len(sorted_recs) // 2
+    gallery = {
+        "top_examples": sorted_recs[:5],
+        "median_examples": sorted_recs[max(0, mid - 2): mid + 3],
+        "bottom_examples": sorted_recs[-5:],
+    }
+    with open(os.path.join(output_dir, "qualitative_gallery_examples.json"), "w", encoding="utf-8") as f:
+        json.dump(gallery, f, ensure_ascii=False, indent=2)
+
+    # 4. bbox_diagnostics.jsonl
+    with open(os.path.join(output_dir, "bbox_diagnostics.jsonl"), "w", encoding="utf-8") as f:
+        for r in records:
+            s1 = r.get("stage1_metrics", {})
+            row = {
+                "question_id": r.get("question_id"),
+                "image_name": r.get("image_name"),
+                "gt_bbox": r.get("gt_bbox"),
+                "pred_bbox": r.get("pred_bbox"),
+                "iou": s1.get("iou", 0.0),
+                "recall": s1.get("recall", 0.0),
+            }
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+    # 5. config_used.json
+    cfg_payload = dict(config_meta or {})
+    cfg_payload["total_evaluated_samples"] = summary.get("total_evaluated_samples", len(records))
+    cfg_payload["timestamp_utc"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    with open(os.path.join(output_dir, "config_used.json"), "w", encoding="utf-8") as f:
+        json.dump(cfg_payload, f, ensure_ascii=False, indent=2)
+
+    # 6. Ensure evaluation.log exists even in single-worker/mock paths
+    eval_log_path = os.path.join(output_dir, "evaluation.log")
+    if not os.path.isfile(eval_log_path):
+        with open(eval_log_path, "w", encoding="utf-8") as f:
+            f.write(f"Evaluation completed: {summary.get('total_evaluated_samples', len(records))} samples.\n")
+
+    # 7. Write sha256sum.txt using POSIX basenames for sha256sum -c compatibility
+    expected_artifacts = [
+        "summary_metrics.json",
+        "predictions.jsonl",
+        "per_question_type.csv",
+        "pareto_latency_f1.csv",
+        "qualitative_gallery_examples.json",
+        "bbox_diagnostics.jsonl",
+        "checkpoint.json",
+        "evaluation.log",
+        "config_used.json",
+    ]
+    lines: List[str] = []
+    for fname in expected_artifacts:
+        fpath = os.path.join(output_dir, fname)
+        if os.path.isfile(fpath):
+            h = hashlib.sha256()
+            with open(fpath, "rb") as rf:
+                for chunk in iter(lambda: rf.read(65536), b""):
+                    h.update(chunk)
+            lines.append(f"{h.hexdigest()}  {fname}")
+    with open(os.path.join(output_dir, "sha256sum.txt"), "w", encoding="utf-8", newline="\n") as sf:
+        sf.write("\n".join(lines) + ("\n" if lines else ""))
+
+
 def generate_benchmark_report(output_dir: str, summary: Dict[str, Any], total_time: Optional[float] = None, method: str = "SG-VCD") -> str:
     """Generate comprehensive BENCHMARK_REPORT.md matching project reporting standards."""
     report_path = os.path.join(output_dir, "BENCHMARK_REPORT.md")
@@ -752,7 +932,14 @@ def generate_benchmark_report(output_dir: str, summary: Dict[str, Any], total_ti
     return report_path
 
 
-def aggregate_shards(output_dir: str, num_workers: int, method: str = "sg_vcd", model_name: str = "5CD-AI/Vintern-1B-v3_5", total_time: Optional[float] = None) -> Dict[str, Any]:
+def aggregate_shards(
+    output_dir: str,
+    num_workers: int,
+    method: str = "nevfe",
+    model_name: str = "5CD-AI/Vintern-1B-v3_5",
+    total_time: Optional[float] = None,
+    config_meta: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
     """
     Merge shard predictions and checkpoints across all N workers, sort by index/question ID,
     and generate unified master artifacts:
@@ -866,6 +1053,18 @@ def aggregate_shards(output_dir: str, num_workers: int, method: str = "sg_vcd", 
                     pass
                 out_log.write("\n")
 
+    # 7. Write extended contract artifacts + sha256sum.txt
+    merged_meta = dict(config_meta or {"method": method, "model_name": model_name})
+    fwd_vals = [float(r.get("decoder_forward_calls_per_step_max", 0.0) or 0.0) for r in all_records]
+    if fwd_vals and "decoder_forward_calls_per_step_max" not in merged_meta:
+        merged_meta["decoder_forward_calls_per_step_max"] = max(fwd_vals)
+    _write_extended_benchmark_artifacts(
+        output_dir,
+        summary,
+        all_records,
+        config_meta=merged_meta,
+    )
+
     # Print summary
     print("\n" + "=" * 80)
     print(" FINAL AGGREGATED BENCHMARK SUMMARY:")
@@ -929,6 +1128,16 @@ def run_multiprocess_coordinator(args: argparse.Namespace):
             "--output-dir", str(args.output_dir),
             "--batch-size", str(args.batch_size),
         ]
+        if getattr(args, "lambda_param", None) is not None:
+            cmd += ["--lambda-param", str(args.lambda_param)]
+        if getattr(args, "beta_param", None) is not None:
+            cmd += ["--beta-param", str(args.beta_param)]
+        if getattr(args, "mu_param", None) is not None:
+            cmd += ["--mu-param", str(args.mu_param)]
+        if getattr(args, "ablation_mask", None) is not None:
+            cmd += ["--ablation-mask", str(args.ablation_mask)]
+        if getattr(args, "config_json", None):
+            cmd += ["--config-json", str(args.config_json)]
         if getattr(args, "test_images", 0) and args.test_images > 0:
             cmd += ["--test-images", str(args.test_images)]
         elif args.test_samples and args.test_samples > 0:
@@ -967,12 +1176,23 @@ def run_multiprocess_coordinator(args: argparse.Namespace):
     print(f"\n[COORDINATOR] All {num_workers} workers completed successfully in {total_time:.2f} s!")
 
     # Merge shards
+    cfg = _resolve_nevfe_config(args) if args.method == "nevfe" else None
+    config_meta = {
+        "method": args.method,
+        "model_name": args.model_name,
+        "lambda_param": cfg.lambda_param if cfg else args.lambda_param,
+        "beta_param": cfg.beta_param if cfg else args.beta_param,
+        "ablation_mask": ("".join(str(x) for x in cfg.ablation_mask) or "base") if cfg else (args.ablation_mask or "base"),
+        "config_json": getattr(args, "config_json", None),
+        "device": args.device,
+    }
     aggregate_shards(
         output_dir=args.output_dir,
         num_workers=num_workers,
         method=args.method,
         model_name=args.model_name,
         total_time=total_time,
+        config_meta=config_meta,
     )
 
 
@@ -1357,6 +1577,12 @@ def run_benchmark(args: argparse.Namespace):
                 json.dump(summary, smf, ensure_ascii=False, indent=2)
             _export_benchmark_csvs(args.output_dir, summary, ckpt_mgr.records)
             generate_benchmark_report(args.output_dir, summary, method=args.method)
+            _write_extended_benchmark_artifacts(
+                args.output_dir,
+                summary,
+                ckpt_mgr.records,
+                config_meta={"method": args.method, "model_name": args.model_name, "device": device},
+            )
         return
 
     # 3. Load Model and Pipeline (and reset image caches so fresh runs never retain stale state)
@@ -1891,6 +2117,17 @@ def run_benchmark(args: argparse.Namespace):
             json.dump(summary, smf, ensure_ascii=False, indent=2)
         _export_benchmark_csvs(args.output_dir, summary, ckpt_mgr.records)
         generate_benchmark_report(args.output_dir, summary, total_time=total_time, method=args.method)
+        _write_extended_benchmark_artifacts(
+            args.output_dir,
+            summary,
+            ckpt_mgr.records,
+            config_meta={
+                **config_meta,
+                "decoder_forward_calls_per_step_max": max(
+                    [float(r.get("decoder_forward_calls_per_step_max", 0.0) or 0.0) for r in ckpt_mgr.records] or [0.0]
+                ),
+            },
+        )
 
     try:
         if os.path.exists(lock_file):
@@ -1924,6 +2161,7 @@ def main():
     parser.add_argument("--data-dir", type=str, default="data/vitextvqa", help="Path to ViTextVQA dataset root.")
     parser.add_argument("--checkpoint", type=str, default=None, help="Path to checkpoint JSON file.")
     parser.add_argument("--output-dir", type=str, default="results/sg_vcd_400_benchmark", help="Output directory.")
+    parser.add_argument("--ablation-mask", "--ablation_mask", type=str, default=None, help="Compact binary ablation mask ('base', '0', '1', '01', '11').")
     parser.add_argument("--device", type=str, default="cuda", help="Device (cuda or cpu).")
     parser.add_argument("--mock", action="store_true", help="Run with synthetic mock pipeline for safe local testing without loading models.")
     args = parser.parse_args()

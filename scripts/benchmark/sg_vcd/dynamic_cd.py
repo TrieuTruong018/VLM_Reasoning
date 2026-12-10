@@ -137,6 +137,8 @@ class DynamicContrastiveDecoder:
             h_bar_eos: DCEB predictive entropy midpoint threshold (1.80 nats)
             tau_h_eos: DCEB predictive entropy logistic sigmoid scale (0.40)
             delta_peak_min: DCEB minimum historical peak contrast floor (0.50)
+            lambda_diac: Theorem 40 Bounded Rényi Reference Mixture weight (default 0.10)
+            mu_diac: Theorem 40 Visual Curvature Gating exponent (default 1.0)
         """
         self.alpha_0 = float(alpha_0)
         self.beta_0 = float(beta_0)
